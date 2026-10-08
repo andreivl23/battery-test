@@ -23,6 +23,8 @@ In andRaser, open **Advanced tools -> Run custom script**, select
 `battery-test.sh`, and choose **Start battery test**. The launch screen shows current charge, battery health (full/design), reported
 capacities, and cycle count for each battery. Accept the suggested laptop serial
 number as the run ID with Enter, or supply another ID such as `LAPTOP-42`.
+For a loaded test, choose **Start light-load battery test** instead. Idle remains
+the default. The light option requires `stress-ng` in the live environment.
 Then unplug AC power when ready.
 A large ASCII timer counts from the first observed discharge, usually just after
 the charging cable is unplugged. It updates every second alongside battery
@@ -34,11 +36,13 @@ stored in each CSV row and shown in the timer and results. Relaunch it and
 choose **Read previous results** to see the last complete reading for each
 battery in each saved run. Results display elapsed time as hours, minutes, and
 seconds, plus one stat per line for estimated and reported capacity and battery
-health. CSV files can also be read from the writable USB
+health. Results also list sudden charge drops for each battery, including the
+before/after charge, drop in percentage points, duration, and UTC timestamps.
+CSV files can also be read from the writable USB
 partition on Windows. Results are stored separately from andRaser audit logs.
 
-Keep the lid open and ensure the machine stays awake. This is an idle-runtime
-test: the script does not generate load or change suspend, display, lid, or
+Keep the lid open and ensure the machine stays awake. Tests run idle unless the
+light workload is selected. The script does not change suspend, display, lid, or
 critical-battery policies. Firmware or OS shutdown can end the test before the
 battery is completely empty.
 
@@ -50,6 +54,9 @@ bash battery-test.sh
 
 # Start immediately, with a 30-second sampling interval
 bash battery-test.sh --start --id LAPTOP-42 --interval 30
+
+# Run the optional light workload while discharging
+bash battery-test.sh --start --id LAPTOP-42 --load light
 
 # Save to an existing persistent directory
 bash battery-test.sh --start --id LAPTOP-42 --output-dir /mnt/andraser-files/logs
@@ -79,10 +86,68 @@ filesystem types are refused by default. An explicit `--output-dir` bypasses
 that filesystem-type check: select persistent storage to retain results after
 shutdown.
 
+## Light workload
+
+Select `--load light` or **Start light-load battery test** in the menu.
+`--load idle` explicitly selects the default idle test. Only light tests need
+`stress-ng`; a missing executable is reported before creating a CSV. On Debian,
+install it in the live environment with:
+
+```bash
+sudo apt-get install --no-install-recommends stress-ng
+```
+
+The `light-fixed-v2` profile runs a fixed batch of 10,000 `stress-ng` CPU bogo
+operations every 30 seconds, using one worker, the `int64` method, and seed 1.
+The worker computes at full speed until the batch finishes, then exits; the
+machine rests until the next scheduled start. Faster CPUs can finish sooner and
+spend more time idle, while slower CPUs spend longer on the same work. The
+amount of work is not scaled by core count or calibrated separately per laptop.
+Bogo operations are stress-ng work units, not individual CPU instructions.
+
+Use `--work-ops N` to set batch size (1-100000000) and `--work-period SECONDS`
+to set spacing (1-3600 seconds), independently of the CSV sample interval:
+
+```bash
+bash battery-test.sh --start --id LAPTOP-42 --load light --work-ops 5000 --work-period 30
+```
+
+Defaults are starting values, not a calibrated browsing benchmark. Compare
+machines using the same stress-ng version, method, seed, batch size, and spacing;
+implementation and operation-counting changes between versions can affect the
+amount of computation. If batches leave too little idle time on the older
+machine, reduce the batch size or increase spacing equally for both machines.
+
+The first batch starts when any detected battery reports `Discharging`. A batch
+still running at the next scheduled start is allowed to finish; that start is
+skipped. Batches never overlap, and missed starts are not queued for catch-up.
+When none reports discharge, including when AC is reconnected, the worker is
+stopped and the schedule resets. Discharge resumes with a fresh full batch.
+Status, completion, and scheduled starts are checked every second, independently
+of CSV sampling, with delays from sampling, flushing, and process startup.
+Ctrl+C, termination, and logger errors stop and wait for the test's own worker.
+Successful batch completion is normal; a nonzero worker exit aborts the test.
+
+This is a repeatable approximation of intermittent browsing activity.
+It does not reproduce Windows runtime, browser rendering, Wi-Fi traffic, or
+video decoding. Keep display brightness, power settings, and background
+activity consistent when comparing machines. Use measured battery watts to
+judge the load on each laptop. Short demand bursts may reveal voltage sag or
+sudden charge drops, but this is not a comprehensive battery fault test.
+
+New CSV rows record the selected profile (`idle` or `light-fixed-v2`), its phase
+(`idle`, `paused`, `working`, or `resting`), batch size, spacing, and stress-ng
+version. Results show these settings and the last saved phase. Short batches
+may finish between CSV samples. Older 19-column files retain their `light-v1`
+duty-cycle profile and phases when read; 15- and 17-column files show
+`not recorded (older CSV)` for workload. Their readings and estimates remain
+available. Idle rows leave batch settings and stress-ng version blank.
+
 ## Readings and interpretation
 
 Each CSV sample contains one row per detected battery:
 
+- Workload profile, phase, fixed batch size and spacing, and stress-ng version.
 - Run ID, nominal battery voltage where available, UTC timestamp, and elapsed
   seconds since the first observed `Discharging` status. The two existing time
   columns are retained for CSV compatibility and contain the same value.
@@ -114,6 +179,21 @@ time; changing load and firmware reserve affect it. Statistics refresh every
 second in the live terminal view. Predictions are separate for each battery,
 not a combined laptop runtime. They are not added to the CSV schema.
 
+### Sudden charge drops
+
+Results flag a decrease of at least 10 percentage points within 30 seconds,
+including drops spread across multiple samples. For example, 31% to 7% in
+10 seconds is reported as a 24-percentage-point drop. Overlapping detections
+are grouped into one event; its total duration can exceed 30 seconds if the
+charge continues dropping rapidly. Unchanged readings do not repeat a warning.
+Each event shows the charge change, duration, and start/end UTC timestamps.
+
+Detection uses valid charge percentages and elapsed seconds independently for
+each battery and does not require power readings. Missing or invalid charge or
+elapsed readings, non-increasing elapsed times, and charge increases reset the
+detection window. Incomplete CSV rows are ignored. Older 15-column files are
+supported. These warnings do not change the capacity-estimation calculation.
+
 ### Estimated versus reported capacity
 
 Previous results show estimated full capacity in Wh and as a percentage of
@@ -144,8 +224,11 @@ System-reported energy capacities are converted from micro-watt-hours to Wh.
 Charge-only batteries use charge capacity times `voltage_min_design` to estimate
 reported Wh; without nominal voltage they display mAh instead. Instantaneous
 voltage is not used to convert full/design charge capacity. Older 15-column CSV
-files remain readable and are labeled `legacy (no ID)`; new files append ID and
-nominal voltage columns to the original schema.
+files remain readable and are labeled `legacy (no ID)`. The 17-column format
+with ID and nominal voltage remains readable too. New files retain those columns
+and append workload profile, phase, batch size, spacing, and stress-ng version,
+giving 22 columns. Older 19-column files with only profile and phase remain
+readable.
 
 The header and every sample are flushed with `sync -f`. Abrupt power loss can
 still lose the latest sample or damage an exFAT filesystem. Use the last complete
@@ -164,7 +247,8 @@ Files:
 
 Runtime requirements are Linux, Bash, coreutils (including `sync -f` and `fold`), `awk`,
 and `findmnt` from util-linux, plus `/sys/class/power_supply` and `/proc/uptime`.
-These tools are available in the andRaser live environment.
+These tools are available in the andRaser live environment. Optional light-load
+tests also require `stress-ng`; idle tests and results reading do not.
 
 Install development tools on Debian:
 
@@ -187,10 +271,16 @@ logger and a mocked `sync` to check flushing. Tests cover serial-number defaults
 statistics, runtime predictions and unavailable readings, short result lines,
 run ID prompting, validation and storage, integration of variable
 power draw and multiple batteries, interruptions and missing readings, legacy
-results and nominal-voltage conversion, as well as power readings,
+results and nominal-voltage conversion, sudden charge drops and overlapping
+windows, threshold boundaries and invalid readings, as well as power readings,
 current/voltage fallback, invalid options and absent batteries, refusal of a
 RAM-backed default directory, previous results with a torn final row, and the
-start/discharge timers. A terminal smoke check was also performed with a fixture
+start/discharge timers. Workload tests cover idle defaults, dependency validation,
+fixed batch completion and idle periods, skipped starts during overruns,
+configurable work and spacing, pause/resume on AC, independence from sampling
+interval, worker failures and cleanup, signal handling, menu selection, and
+compatibility with older duty-cycle workload CSVs. Load tests use a mock `stress-ng`, so they do not stress the host.
+A terminal smoke check was also performed with a fixture
 battery to verify the interactive menu and large timer.
 
 Preserve `set -Eeuo pipefail`, quoted expansions, two-space indentation, and
