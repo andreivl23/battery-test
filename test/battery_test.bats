@@ -193,19 +193,21 @@ printf "%s\n" "$((step + 1))" >"$ANDRASER_BATTERY_PROC_ROOT/step"
   [[ "$output" == *'Workload: idle'* ]]
 }
 
-@test "light load validates options and dependency before creating a CSV" {
-  run bash "$SCRIPT" --start --load heavy --id fixture --output-dir "$BATS_TEST_TMPDIR/output"
+@test "loaded tests validate options and dependency before creating a CSV" {
+  run bash "$SCRIPT" --start --load turbo --id fixture --output-dir "$BATS_TEST_TMPDIR/output"
   [ "$status" -eq 1 ]
-  [[ "$output" == *'Load must be idle or light.'* ]]
+  [[ "$output" == *'Load must be idle, light, medium or heavy.'* ]]
   run bash "$SCRIPT" --load
   [ "$status" -eq 1 ]
   [[ "$output" == *'Missing value for --load.'* ]]
   mkdir "$BATS_TEST_TMPDIR/limited-bin"
   ln -s "$(command -v dirname)" "$BATS_TEST_TMPDIR/limited-bin/dirname"
   ln -s "$(command -v awk)" "$BATS_TEST_TMPDIR/limited-bin/awk"
-  run env PATH="$BATS_TEST_TMPDIR/limited-bin" /bin/bash "$SCRIPT" --start --load light --id fixture --output-dir "$BATS_TEST_TMPDIR/output"
-  [ "$status" -eq 1 ]
-  [[ "$output" == *'Light load requires stress-ng'* ]]
+  for level in light medium heavy; do
+    run env PATH="$BATS_TEST_TMPDIR/limited-bin" /bin/bash "$SCRIPT" --start --load "$level" --id fixture --output-dir "$BATS_TEST_TMPDIR/output"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"${level^} load requires stress-ng"* ]]
+  done
   run env PATH="$BATS_TEST_TMPDIR/limited-bin" /bin/bash "$SCRIPT" --results --load light --output-dir "$BATS_TEST_TMPDIR/output"
   [ "$status" -eq 0 ]
   [[ "$output" == *'No previous battery tests'* ]]
@@ -216,7 +218,7 @@ printf "%s\n" "$((step + 1))" >"$ANDRASER_BATTERY_PROC_ROOT/step"
   load_sequence
   run bash "$SCRIPT" --start --load light --id fixture --interval 1 --output-dir "$BATS_TEST_TMPDIR/output"
   [ "$status" -eq 1 ]
-  [ "$(awk '/^start / { print $8 }' "$STRESS_LOG")" = $'10000\n10000\n10000' ]
+  [ "$(awk '/^start / { print $8 }' "$STRESS_LOG")" = $'100000\n100000\n100000' ]
   [ "$(awk '/^done / { n++ } END { print n+0 }' "$STRESS_LOG")" -eq 2 ]
   [ "$(awk '/^stop / { n++ } END { print n+0 }' "$STRESS_LOG")" -eq 1 ]
   [ "$(awk '/^start / && $3 == "--cpu" && $4 == 1 && $5 == "--cpu-method" && $6 == "int64" && $9 == "--seed" && $10 == 1 { n++ } END { print n+0 }' "$STRESS_LOG")" -eq 3 ]
@@ -224,11 +226,11 @@ printf "%s\n" "$((step + 1))" >"$ANDRASER_BATTERY_PROC_ROOT/step"
   assert_load_stopped
   file=("$BATS_TEST_TMPDIR/output/"*.csv)
   [ "$(awk -F '","' 'NR > 1 { print $19 }' "${file[0]}")" = $'paused\nworking\nresting\nresting\nworking\nworking\nresting\npaused\nworking' ]
-  [ "$(awk -F '","' 'NR > 1 && $18 == "light-fixed-v2" && $20 == 10000 && $21 == 30 { n++ } END { print n+0 }' "${file[0]}")" -eq 9 ]
+  [ "$(awk -F '","' 'NR > 1 && $18 == "light-fixed-v2" && $20 == 100000 && $21 == 30 { n++ } END { print n+0 }' "${file[0]}")" -eq 9 ]
   run bash "$SCRIPT" --results --output-dir "$BATS_TEST_TMPDIR/output"
   [ "$status" -eq 0 ]
   [[ "$output" == *'Workload: light-fixed-v2'* ]]
-  [[ "$output" == *'One CPU: 10000 int64 operations every 30s; discharge only.'* ]]
+  [[ "$output" == *'One CPU: 100000 int64 operations every 30s; discharge only.'* ]]
   [[ "$output" == *'stress-ng version: 0.19.02'* ]]
 }
 
@@ -236,7 +238,7 @@ printf "%s\n" "$((step + 1))" >"$ANDRASER_BATTERY_PROC_ROOT/step"
   load_sequence
   run bash "$SCRIPT" --start --load light --id fixture --interval 60 --output-dir "$BATS_TEST_TMPDIR/output"
   [ "$status" -eq 1 ]
-  [ "$(awk '/^start / { print $8 }' "$STRESS_LOG")" = $'10000\n10000\n10000' ]
+  [ "$(awk '/^start / { print $8 }' "$STRESS_LOG")" = $'100000\n100000\n100000' ]
   [ "$(awk '/^done / { n++ } END { print n+0 }' "$STRESS_LOG")" -eq 2 ]
   [ "$(awk '/^stop / { n++ } END { print n+0 }' "$STRESS_LOG")" -eq 1 ]
   assert_load_stopped
@@ -245,12 +247,12 @@ printf "%s\n" "$((step + 1))" >"$ANDRASER_BATTERY_PROC_ROOT/step"
 }
 
 @test "fixed work validates batch size and period before creating logs" {
-  for value in 0 -1 abc 010 100000001 1000000000; do
+  for value in '' 0 -1 abc 010 100000001 1000000000; do
     run bash "$SCRIPT" --load light --work-ops "$value" --id fixture --output-dir "$BATS_TEST_TMPDIR/output"
     [ "$status" -eq 1 ]
     [[ "$output" == *'Work operations must be an integer'* ]]
   done
-  for value in 0 -1 abc 030 3601 10000; do
+  for value in '' 0 -1 abc 030 3601 10000; do
     run bash "$SCRIPT" --load light --work-period "$value" --id fixture --output-dir "$BATS_TEST_TMPDIR/output"
     [ "$status" -eq 1 ]
     [[ "$output" == *'Work period must be an integer'* ]]
@@ -288,7 +290,7 @@ printf "%s\n" "$((step + 1))" >"$ANDRASER_BATTERY_PROC_ROOT/step"
   [[ "$output" == *'One CPU: 1234 int64 operations every 10s; discharge only.'* ]]
 }
 
-@test "fixed work cancels a running batch on AC and restarts a full batch on discharge" {
+@test "all loaded tests cancel on AC and restart a full batch on discharge" {
   mock_stress
   mock_load_sleep '
 step=0
@@ -302,11 +304,14 @@ printf "%s\n" "$state" >"$ANDRASER_BATTERY_SYS_ROOT/class/power_supply/BAT0/stat
 printf "%s.0 0.0\n" "$seconds" >"$ANDRASER_BATTERY_PROC_ROOT/uptime"
 printf "%s\n" "$((step + 1))" >"$ANDRASER_BATTERY_PROC_ROOT/step"
 '
-  run bash "$SCRIPT" --start --load light --id fixture --interval 1 --output-dir "$BATS_TEST_TMPDIR/output"
-  [ "$status" -eq 1 ]
-  [ "$(awk '/^start / { print $8 }' "$STRESS_LOG")" = $'10000\n10000' ]
-  [ "$(awk '/^stop / { n++ } END { print n+0 }' "$STRESS_LOG")" -eq 2 ]
-  assert_load_stopped
+  for level in light medium heavy; do
+    run bash "$SCRIPT" --start --load "$level" --id fixture --interval 1 --output-dir "$BATS_TEST_TMPDIR/output"
+    [ "$status" -eq 1 ]
+    [ "$(awk '/^start / { n++ } END { print n+0 }' "$STRESS_LOG")" -eq 2 ]
+    [ "$(awk '/^stop / { n++ } END { print n+0 }' "$STRESS_LOG")" -eq 2 ]
+    assert_load_stopped
+    rm "$STRESS_LOG" "$ANDRASER_BATTERY_PROC_ROOT/step"
+  done
 }
 
 @test "fixed work CSV preserves estimates, sudden drops and ignores incomplete metadata" {
@@ -385,15 +390,66 @@ kill -s "$TEST_SIGNAL" "$PPID"
   [ "$(awk '/^stop / { n++ } END { print n+0 }' "$STRESS_LOG")" -eq 2 ]
 }
 
-@test "interactive menu offers light load without changing existing choices" {
+@test "interactive test submenu offers idle through heavy" {
   mock_stress
   mock_load_sleep 'wait_starts 1; exit 1'
-  run bash -c 'printf "3\n" | script -q -e -c "bash \"$1\" --id fixture --output-dir \"$2\"" /dev/null' _ "$SCRIPT" "$BATS_TEST_TMPDIR/output"
+  for selection in 2 3 4; do
+    case "$selection" in
+      2) profile=light-fixed-v2 ;;
+      3) profile=medium-fixed-v1 ;;
+      4) profile=heavy-fixed-v1 ;;
+    esac
+    run bash -c 'printf "1\n%s\n" "$3" | script -q -e -c "bash \"$1\" --id fixture --output-dir \"$2\"" /dev/null' _ "$SCRIPT" "$BATS_TEST_TMPDIR/output" "$selection"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *'2) Read previous results'* ]]
+    [[ "$output" == *'1) Idle'* ]]
+    [[ "$output" == *'2) Light'* ]]
+    [[ "$output" == *'3) Medium'* ]]
+    [[ "$output" == *'4) Heavy'* ]]
+    [[ "$output" == *"Workload: $profile"* ]]
+    assert_load_stopped
+    rm "$STRESS_LOG"
+  done
+}
+
+@test "interactive defaults start idle and results bypass the load submenu" {
+  mock_stress
+  run bash -c 'printf "\n\n" | script -q -e -c "bash \"$1\" --id fixture --output-dir \"$2\"" /dev/null' _ "$SCRIPT" "$BATS_TEST_TMPDIR/output"
   [ "$status" -eq 1 ]
-  [[ "$output" == *'2) Read previous results'* ]]
-  [[ "$output" == *'3) Start light-load battery test'* ]]
-  [[ "$output" == *'Workload: light-fixed-v2'* ]]
-  assert_load_stopped
+  [[ "$output" == *'Workload: idle'* ]]
+  [ ! -f "$STRESS_LOG" ]
+  run bash -c 'printf "2\n" | script -q -e -c "bash \"$1\" --output-dir \"$2\"" /dev/null' _ "$SCRIPT" "$BATS_TEST_TMPDIR/output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'Run ID: fixture'* ]]
+  [[ "$output" != *'Select test load:'* ]]
+}
+
+@test "medium and heavy presets record settings and support explicit overrides" {
+  mock_stress
+  mock_load_sleep 'wait_starts 1; exit 1'
+  for level in medium heavy; do
+    case "$level" in
+      medium) ops=1000000; period=10 ;;
+      heavy) ops=10000000; period=1 ;;
+    esac
+    run bash "$SCRIPT" --start --load "$level" --id "$level" --output-dir "$BATS_TEST_TMPDIR/output"
+    [ "$status" -eq 1 ]
+    [[ "$(cat "$STRESS_LOG")" == *"--cpu 1 --cpu-method int64 --cpu-ops $ops --seed 1 --quiet"* ]]
+    file=("$BATS_TEST_TMPDIR/output/battery-test-$level-"*.csv)
+    [[ "$(tail -n 1 "${file[0]}")" == *"\"$level-fixed-v1\",\"working\",\"$ops\",\"$period\",\"0.19.02\"" ]]
+    assert_load_stopped
+    run bash "$SCRIPT" --results --output-dir "$BATS_TEST_TMPDIR/output"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Workload: $level-fixed-v1"* ]]
+    [[ "$output" == *"One CPU: $ops int64 operations every ${period}s; discharge only."* ]]
+    rm "$STRESS_LOG"
+    run bash "$SCRIPT" --start --load "$level" --work-ops 1234 --work-period 7 --id custom --output-dir "$BATS_TEST_TMPDIR/output"
+    [ "$status" -eq 1 ]
+    [[ "$(cat "$STRESS_LOG")" == *'--cpu-ops 1234'* ]]
+    [[ "$output" == *'One CPU: 1234 int64 operations every 7s'* ]]
+    assert_load_stopped
+    rm "$STRESS_LOG"
+  done
 }
 
 @test "older duty-cycle workload CSV preserves capacity estimates and sudden drops" {
@@ -504,9 +560,49 @@ kill -s "$TEST_SIGNAL" "$PPID"
   [ "$(printf '%s' "$output" | grep -c 'Estimated full capacity: 60.00 Wh')" -eq 2 ]
   [ "$(printf '%s' "$output" | grep -c 'Estimated health (estimated/design): 100.0%')" -eq 2 ]
   [[ "$output" == *'Time since unplugging: 1h 00m 00s'* ]]
+  [[ "$output" == *'Average power: 12.000 W'* ]]
+  [[ "$output" == *'Average power: 24.000 W'* ]]
   [ "$(printf '%s' "$output" | grep -c 'System full capacity: 50.00 Wh')" -eq 2 ]
   [ "$(printf '%s' "$output" | grep -c 'System design capacity: 60.00 Wh')" -eq 2 ]
   [[ "$output" != *'Sampled discharged energy:'* ]]
+}
+
+@test "saved results time-weight power and exclude charging and missing readings" {
+  file="$BATS_TEST_TMPDIR/output/battery-test-average.csv"
+  printf 'header\n' >"$file"
+  result_row '' BAT0 Charging 100 500 >>"$file"
+  result_row 0 BAT0 Discharging 100 10 >>"$file"
+  result_row 10 BAT0 Discharging '' 20 >>"$file"
+  result_row 40 BAT0 Discharging 99 40 >>"$file"
+  result_row 50 BAT0 Charging 99 500 >>"$file"
+  result_row 60 BAT0 Discharging 99 500 >>"$file"
+  result_row 70 BAT0 Discharging 99 '' >>"$file"
+  result_row 80 BAT0 Discharging 99 0 >>"$file"
+  result_row 90 BAT0 Discharging 99 0 >>"$file"
+  printf '"incomplete' >>"$file"
+  run bash "$SCRIPT" --results --output-dir "$BATS_TEST_TMPDIR/output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'Average power: 21.000 W'* ]]
+  [[ "$output" != *$'\n  Power:'* ]]
+}
+
+@test "saved average requires a valid interval and resets at invalid times and power" {
+  file="$BATS_TEST_TMPDIR/output/battery-test-average-invalid.csv"
+  printf 'header\n' >"$file"
+  result_row 0 BAT0 Discharging 100 0 >>"$file"
+  result_row 10 BAT0 Discharging 99 0 >>"$file"
+  result_row 10 BAT0 Discharging 99 500 >>"$file"
+  result_row 5 BAT0 Discharging 99 500 >>"$file"
+  result_row '' BAT0 Discharging 99 500 >>"$file"
+  result_row 20 BAT0 Discharging 99 500 >>"$file"
+  result_row 30 BAT0 Discharging 99 invalid >>"$file"
+  result_row 40 BAT0 Discharging 99 500 >>"$file"
+  result_row 0 BAT1 Discharging 100 20 >>"$file"
+  result_row 10 BAT1 Charging 100 20 >>"$file"
+  run bash "$SCRIPT" --results --output-dir "$BATS_TEST_TMPDIR/output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'Average power: 0.000 W'* ]]
+  [[ "$output" == *'Average power: unavailable'* ]]
 }
 
 @test "does not estimate across charging or missing readings" {

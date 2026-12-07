@@ -3,19 +3,21 @@ set -Eeuo pipefail
 
 usage() {
   cat <<'HELP'
-Usage: bash battery-test.sh [--start | --results] [--load idle|light] [--id RUN_ID]
+Usage: bash battery-test.sh [--start | --results]
+                          [--load idle|light|medium|heavy] [--id RUN_ID]
                           [--work-ops N] [--work-period SECONDS]
                           [--interval SECONDS] [--output-dir DIR]
 
 Log battery readings until interrupted or the laptop loses power.
 Default interval: 10 seconds. Default output: beside this script on the USB.
 Each CSV sample is flushed to storage. Power settings are not changed.
-Default workload: idle. --load light requires stress-ng and uses one CPU worker.
-Light profile: 10000 int64 CPU operations every 30 seconds, then idle.
+Default workload: idle. Loaded tests require stress-ng and use one CPU worker.
+Fixed int64 operations / spacing: light 100000 / 30s, medium 1000000 / 10s,
+heavy 10000000 / 1s. Workers rest after completing each batch.
 --work-ops sets batch size (1-100000000); --work-period sets spacing (1-3600s).
 One worker; no overlapping batches or catch-up work if a batch runs long.
 Load runs only while discharging and pauses on AC; workers stop on exit.
-Interactive launch offers idle test, light-load test, or previous results.
+Interactive launch offers tests or previous results, then idle through heavy.
 Start on AC power, then unplug it. Stop with Ctrl+C.
 --results shows saved readings, capacity estimates, and sudden charge drops.
 Sudden drops: at least 10 percentage points within 30 seconds.
@@ -200,7 +202,7 @@ show_results() {
         stress_version = NF == 22 ? $22 : ""
         b = $4
         sudden_drop(b, $2, $6, $1)
-        last[b] = "  Last reading: " $1 "\n  Status: " $5 "\n  Charge: " ($6 != "" ? $6 "%" : "unavailable") "\n  Power: " ($7 != "" ? $7 " W" : "unavailable") "\n  Time since unplugging: " ($3 != "" ? duration($3) : "not observed")
+        last[b] = "  Last reading: " $1 "\n  Status: " $5 "\n  Charge: " ($6 != "" ? $6 "%" : "unavailable") "\n  Time since unplugging: " ($3 != "" ? duration($3) : "not observed")
         if (NF >= 19) last[b] = last[b] "\n  Workload phase: " $19
         health[b] = "unavailable"
         if ($9 != "" && $10 > 0) health[b] = sprintf("%.1f%%", $9 / $10 * 100)
@@ -208,10 +210,16 @@ show_results() {
         full[b] = reported($9, $12, NF >= 17 ? $17 : "")
         design[b] = reported($10, $13, NF >= 17 ? $17 : "")
         design_wh[b] = capacity_wh($10, $13, NF >= 17 ? $17 : "")
-        valid = $5 == "Discharging" && $7 ~ /^[0-9]+([.][0-9]+)?$/ && $6 ~ /^[0-9]+$/ && $6 <= 100 && $2 ~ /^[0-9]+$/
+        valid_power = $5 == "Discharging" && $7 ~ /^[0-9]+([.][0-9]+)?$/ && $2 ~ /^[0-9]+$/
+        if (valid_power && previous_power[b] && $2 > time[b]) {
+          seconds = $2 - time[b]
+          total[b] += (power[b] + $7) / 2 * seconds / 3600
+          discharge_seconds[b] += seconds
+        }
+        previous_power[b] = valid_power
+        valid = valid_power && $6 ~ /^[0-9]+$/ && $6 <= 100
         if (valid && previous[b] && $2 > time[b] && $6 <= percent[b]) {
           wh = (power[b] + $7) / 2 * ($2 - time[b]) / 3600
-          total[b] += wh
           segment[b] += wh
           drop = initial[b] - $6
           if (drop >= 10 && drop >= best_drop[b]) {
@@ -231,7 +239,7 @@ show_results() {
           print "Workload: " workload
           if (workload == "light-v1")
             print "  One CPU: 15% baseline; 80% for 2s every 30s; discharge only."
-          if (workload == "light-fixed-v2") {
+          if (workload == "light-fixed-v2" || workload == "medium-fixed-v1" || workload == "heavy-fixed-v1") {
             printf "  One CPU: %s int64 operations every %ss; discharge only.\n", operations, period
             print "  stress-ng version: " stress_version
           }
@@ -239,6 +247,7 @@ show_results() {
         for (b in last) {
           print "\nBattery: " b
           print last[b]
+          printf "  Average power: %s\n", (discharge_seconds[b] > 0 ? sprintf("%.3f W", total[b] * 3600 / discharge_seconds[b]) : "unavailable")
           printf "  Estimated full capacity: %s\n", (best_drop[b] >= 10 ? sprintf("%.2f Wh", estimate[b]) : "unavailable")
           printf "  Estimated health (estimated/design): %s\n", (best_drop[b] >= 10 && design_wh[b] > 0 ? sprintf("%.1f%%", estimate[b] / design_wh[b] * 100) : "unavailable")
           if (best_drop[b] < 10) print "  Needs continuous readings and >=10-point drop."
@@ -302,7 +311,7 @@ stop_load() {
 }
 
 update_load() {
-  [[ "$workload" == light ]] || return 0
+  [[ "$workload" != idle ]] || return 0
   local now="$1" battery discharging=0
   shift
   if [[ -n "$load_pid" ]] && ! kill -0 "$load_pid" 2>/dev/null; then
@@ -310,7 +319,7 @@ update_load() {
       load_pid=''
     else
       load_pid=''
-      fail 'Light workload failed; test aborted.'
+      fail "${workload^} workload failed; test aborted."
     fi
   fi
   for battery in "$@"; do
@@ -342,7 +351,9 @@ main() {
   local now elapsed='' discharge_start='' timestamp status
   local current voltage watts present timer_text
   local workload=idle load_profile=idle load_phase=idle load_next=''
-  local work_ops=10000 work_period=30 saved_ops='' saved_period='' stress_version=''
+  local work_ops='' work_period='' saved_ops='' saved_period='' stress_version=''
+  local explicit_ops=0 explicit_period=0
+  local load_choice default_load_choice
   local -a batteries=()
   output_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
   SYS_ROOT="${ANDRASER_BATTERY_SYS_ROOT:-/sys}"
@@ -370,8 +381,10 @@ main() {
         (($# >= 2)) || fail "Missing value for $1."
         if [[ "$1" == --work-ops ]]; then
           work_ops="$2"
+          explicit_ops=1
         else
           work_period="$2"
+          explicit_period=1
         fi
         shift 2
         ;;
@@ -396,11 +409,14 @@ main() {
   if [[ ! "$interval" =~ ^[1-9][0-9]{0,3}$ ]] || ((interval > 3600)); then
     fail 'Interval must be an integer from 1 to 3600 seconds.'
   fi
-  [[ "$workload" == idle || "$workload" == light ]] || fail 'Load must be idle or light.'
-  if [[ ! "$work_ops" =~ ^[1-9][0-9]{0,8}$ ]] || ((work_ops > 100000000)); then
+  case "$workload" in
+    idle | light | medium | heavy) ;;
+    *) fail 'Load must be idle, light, medium or heavy.' ;;
+  esac
+  if ((explicit_ops)) && { [[ ! "$work_ops" =~ ^[1-9][0-9]{0,8}$ ]] || ((work_ops > 100000000)); }; then
     fail 'Work operations must be an integer from 1 to 100000000.'
   fi
-  if [[ ! "$work_period" =~ ^[1-9][0-9]{0,3}$ ]] || ((work_period > 3600)); then
+  if ((explicit_period)) && { [[ ! "$work_period" =~ ^[1-9][0-9]{0,3}$ ]] || ((work_period > 3600)); }; then
     fail 'Work period must be an integer from 1 to 3600 seconds.'
   fi
   [[ -d "$output_dir" && -w "$output_dir" ]] || fail 'Output directory must exist and be writable.'
@@ -412,27 +428,57 @@ main() {
   done
   printf '\n'
   if [[ "$action" == auto && -t 0 ]]; then
-    printf '1) Start battery test (%s)\n2) Read previous results\n3) Start light-load battery test\nChoice [1]: ' "$workload"
+    printf '1) Start battery test\n2) Read previous results\nChoice [1]: '
     IFS= read -r choice || return 1
     case "$choice" in
-      1 | '') action=start ;;
-      2) action=results ;;
-      3)
+      1 | '')
         action=start
-        workload=light
+        case "$workload" in
+          idle) default_load_choice=1 ;;
+          light) default_load_choice=2 ;;
+          medium) default_load_choice=3 ;;
+          heavy) default_load_choice=4 ;;
+        esac
+        printf '\nSelect test load:\n1) Idle\n2) Light\n3) Medium\n4) Heavy\nChoice [%s]: ' "$default_load_choice"
+        IFS= read -r load_choice || return 1
+        case "${load_choice:-$default_load_choice}" in
+          1) workload=idle ;;
+          2) workload=light ;;
+          3) workload=medium ;;
+          4) workload=heavy ;;
+          *) fail 'Choose 1, 2, 3 or 4 for the test load.' ;;
+        esac
         ;;
-      *) fail 'Choose 1, 2 or 3.' ;;
+      2) action=results ;;
+      *) fail 'Choose 1 or 2.' ;;
     esac
   fi
   if [[ "$action" == results ]]; then
     show_results "$output_dir"
     return
   fi
-  if [[ "$workload" == light ]]; then
-    command -v stress-ng >/dev/null || fail 'Light load requires stress-ng; install it in the live environment.'
+  case "$workload" in
+    idle | light)
+      work_ops="${work_ops:-100000}"
+      work_period="${work_period:-30}"
+      load_profile="$workload"
+      [[ "$workload" != light ]] || load_profile=light-fixed-v2
+      ;;
+    medium)
+      work_ops="${work_ops:-1000000}"
+      work_period="${work_period:-10}"
+      load_profile=medium-fixed-v1
+      ;;
+    heavy)
+      work_ops="${work_ops:-10000000}"
+      work_period="${work_period:-1}"
+      load_profile=heavy-fixed-v1
+      ;;
+  esac
+  if [[ "$workload" != idle ]]; then
+    command -v stress-ng >/dev/null || fail "${workload^} load requires stress-ng; install it in the live environment."
     stress_version="$(stress-ng --version | awk 'NR == 1 { gsub(/,/, "", $3); print $3 }')" || fail 'Cannot read stress-ng version.'
     [[ -n "$stress_version" ]] || fail 'Cannot read stress-ng version.'
-    load_profile=light-fixed-v2
     load_phase=paused
     saved_ops="$work_ops"
     saved_period="$work_period"
@@ -472,7 +518,7 @@ main() {
   sync -f "$file" || fail "Cannot flush $file."
   printf 'Saving every %s seconds to %s\nUnplug power when ready. Stop with Ctrl+C.\n' "$interval" "$file"
   printf 'Workload: %s\n' "$load_profile"
-  if [[ "$workload" == light ]]; then
+  if [[ "$workload" != idle ]]; then
     printf 'One CPU: %s int64 operations every %ss, while discharging.\n' "$work_ops" "$work_period"
     printf 'stress-ng version: %s\n' "$stress_version"
   fi

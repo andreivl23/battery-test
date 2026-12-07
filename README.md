@@ -20,11 +20,13 @@ Copy `battery-test.sh` to the USB's custom-script directory:
 | Ventoy | `/andraser/scripts` | `/mnt/ventoy/andraser/scripts` |
 
 In andRaser, open **Advanced tools -> Run custom script**, select
-`battery-test.sh`, and choose **Start battery test**. The launch screen shows current charge, battery health (full/design), reported
+`battery-test.sh`, and choose **Start battery test**, then **Idle**, **Light**,
+**Medium**, or **Heavy**. The launch screen shows current charge, battery health (full/design), reported
 capacities, and cycle count for each battery. Accept the suggested laptop serial
 number as the run ID with Enter, or supply another ID such as `LAPTOP-42`.
-For a loaded test, choose **Start light-load battery test** instead. Idle remains
-the default. The light option requires `stress-ng` in the live environment.
+Idle remains the default. Light, medium, and heavy require `stress-ng` in the
+live environment. Medium and heavy perform more frequent, larger CPU batches
+for tests intended to drain the battery sooner.
 Then unplug AC power when ready.
 A large ASCII timer counts from the first observed discharge, usually just after
 the charging cable is unplugged. It updates every second alongside battery
@@ -42,7 +44,7 @@ CSV files can also be read from the writable USB
 partition on Windows. Results are stored separately from andRaser audit logs.
 
 Keep the lid open and ensure the machine stays awake. Tests run idle unless the
-light workload is selected. The script does not change suspend, display, lid, or
+a loaded test is selected. The script does not change suspend, display, lid, or
 critical-battery policies. Firmware or OS shutdown can end the test before the
 battery is completely empty.
 
@@ -57,6 +59,10 @@ bash battery-test.sh --start --id LAPTOP-42 --interval 30
 
 # Run the optional light workload while discharging
 bash battery-test.sh --start --id LAPTOP-42 --load light
+
+# Use medium or heavy load for faster discharge
+bash battery-test.sh --start --id LAPTOP-42 --load medium
+bash battery-test.sh --start --id LAPTOP-42 --load heavy
 
 # Save to an existing persistent directory
 bash battery-test.sh --start --id LAPTOP-42 --output-dir /mnt/andraser-files/logs
@@ -86,10 +92,28 @@ filesystem types are refused by default. An explicit `--output-dir` bypasses
 that filesystem-type check: select persistent storage to retain results after
 shutdown.
 
-## Light workload
+## Test workloads
 
-Select `--load light` or **Start light-load battery test** in the menu.
-`--load idle` explicitly selects the default idle test. Only light tests need
+Choose **Start battery test** in the main menu to open the load selector, ordered
+**Idle**, **Light**, **Medium**, **Heavy**. **Read previous results** stays in the
+main menu and opens results directly. Enter selects idle by default; `--load`
+changes the load selector's default. `--start --load LEVEL` starts that load
+directly without opening either menu.
+
+| Load | Profile | CPU operations per batch | Batch spacing |
+| --- | --- | ---: | ---: |
+| Idle | `idle` | None | None |
+| Light | `light-fixed-v2` | 100,000 | 30 seconds |
+| Medium | `medium-fixed-v1` | 1,000,000 | 10 seconds |
+| Heavy | `heavy-fixed-v1` | 10,000,000 | 1 second |
+
+All loaded profiles use one CPU worker, the `int64` method, and seed 1. Heavy
+targets sustained work on one CPU, not all cores. Actual utilization and battery
+runtime depend on how quickly the laptop completes each batch; slower laptops
+may already run continuously at medium. These are workload presets, not fixed
+wattage targets or guaranteed test durations.
+
+Use `--load idle|light|medium|heavy` on the command line. Loaded tests need
 `stress-ng`; a missing executable is reported before creating a CSV. On Debian,
 install it in the live environment with:
 
@@ -97,8 +121,11 @@ install it in the live environment with:
 sudo apt-get install --no-install-recommends stress-ng
 ```
 
-The `light-fixed-v2` profile runs a fixed batch of 10,000 `stress-ng` CPU bogo
-operations every 30 seconds, using one worker, the `int64` method, and seed 1.
+The light profile's 100,000 `stress-ng` CPU bogo operations are ten times its
+previous default batch size; the profile name is unchanged
+because the method and scheduling are unchanged. CSV rows record the actual
+batch size, so compare runs with matching settings. To reproduce the previous
+default, use `--work-ops 10000 --work-period 30`.
 The worker computes at full speed until the batch finishes, then exits; the
 machine rests until the next scheduled start. Faster CPUs can finish sooner and
 spend more time idle, while slower CPUs spend longer on the same work. The
@@ -106,10 +133,12 @@ amount of work is not scaled by core count or calibrated separately per laptop.
 Bogo operations are stress-ng work units, not individual CPU instructions.
 
 Use `--work-ops N` to set batch size (1-100000000) and `--work-period SECONDS`
-to set spacing (1-3600 seconds), independently of the CSV sample interval:
+to set spacing (1-3600 seconds), independently of the CSV sample interval.
+These options override the selected load's defaults; omitted settings retain
+that load's preset values:
 
 ```bash
-bash battery-test.sh --start --id LAPTOP-42 --load light --work-ops 5000 --work-period 30
+bash battery-test.sh --start --id LAPTOP-42 --load light --work-ops 200000 --work-period 30
 ```
 
 Defaults are starting values, not a calibrated browsing benchmark. Compare
@@ -128,14 +157,16 @@ of CSV sampling, with delays from sampling, flushing, and process startup.
 Ctrl+C, termination, and logger errors stop and wait for the test's own worker.
 Successful batch completion is normal; a nonzero worker exit aborts the test.
 
-This is a repeatable approximation of intermittent browsing activity.
-It does not reproduce Windows runtime, browser rendering, Wi-Fi traffic, or
+Light is a repeatable approximation of intermittent browsing activity. Medium
+and heavy increase the CPU work to shorten discharge tests. These profiles
+do not reproduce Windows runtime, browser rendering, Wi-Fi traffic, or
 video decoding. Keep display brightness, power settings, and background
 activity consistent when comparing machines. Use measured battery watts to
 judge the load on each laptop. Short demand bursts may reveal voltage sag or
 sudden charge drops, but this is not a comprehensive battery fault test.
 
-New CSV rows record the selected profile (`idle` or `light-fixed-v2`), its phase
+New CSV rows record the selected profile (`idle`, `light-fixed-v2`,
+`medium-fixed-v1`, or `heavy-fixed-v1`), its phase
 (`idle`, `paused`, `working`, or `resting`), batch size, spacing, and stress-ng
 version. Results show these settings and the last saved phase. Short batches
 may finish between CSV samples. Older 19-column files retain their `light-v1`
@@ -178,6 +209,16 @@ readings. It estimates time to empty at the present rate, not the exact shutdown
 time; changing load and firmware reserve affect it. Statistics refresh every
 second in the live terminal view. Predictions are separate for each battery,
 not a combined laptop runtime. They are not added to the CSV schema.
+
+### Average power in saved results
+
+Saved test results show average battery power during discharge for each battery.
+This is a time-weighted average: integrate consecutive power readings using the
+trapezoidal rule, then divide by the covered discharge time. Charging intervals,
+missing or invalid power or elapsed readings, and non-increasing timestamps are
+excluded without bridging those interruptions. Charge percentages are not needed.
+At least two valid discharge samples with increasing timestamps are required;
+otherwise the average is unavailable. Existing CSV files use the same calculation.
 
 ### Sudden charge drops
 
